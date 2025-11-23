@@ -1,0 +1,19 @@
+name: phoenix_channel
+description: A Flutter package for connecting to Phoenix Channels via WebSocket
+version: 1.0.0
+homepage: https://github.com/izeesoft/phoenix_channel
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+  flutter: ">=3.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  web_socket_client: ^0.2.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
