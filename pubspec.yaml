@@ -1,7 +1,7 @@
 name: phoenix_channel
 description: A Flutter package for connecting to Phoenix Channels via WebSocket
-version: 1.0.0
-homepage: https://github.com/izeesoft/phoenix_channel
+version: 1.0.1
+homepage: https://github.com/AdamMusa/phoenix_channel
 license: MIT
 
 environment:

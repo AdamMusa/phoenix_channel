@@ -5,7 +5,7 @@
   "packages": [
     {
       "name": "phoenix_channel",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "flutter",
         "web_socket_client"
