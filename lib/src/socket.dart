@@ -1,6 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:web_socket_client/web_socket_client.dart';
+
+import 'serializer.dart';
 
 /// Represents the connection state of a Phoenix Socket
 enum SocketState {
@@ -24,14 +25,21 @@ class Socket {
   final String _url;
   final String _path;
   final Map<String, String>? _params;
+  final Map<String, String>? _headers;
   final String _vsn;
+  final PhoenixSerializer _serializer;
+  final Backoff? _backoff;
+  final Duration? _connectionTimeout;
 
   WebSocket? _webSocket;
   SocketState _state = SocketState.closed;
   Timer? _heartbeatTimer;
   int _messageRef = 0;
-  final Map<String, Completer<Map<String, dynamic>>> _pendingMessages = {};
+  final Map<String, _PendingPush> _pendingMessages = {};
   final Map<String, List<MessageCallback>> _messageCallbacks = {};
+  final Map<String, void Function()> _channelClosers = {};
+  final List<void Function()> _openCallbacks = [];
+  final List<void Function()> _closeCallbacks = [];
 
   SocketStateCallback? onStateChange;
   SocketErrorCallback? onError;
@@ -39,6 +47,19 @@ class Socket {
 
   /// The heartbeat interval in milliseconds (default: 30000)
   int heartbeatIntervalMs = 30000;
+
+  /// Default timeout for pushes in milliseconds (default: 10000)
+  int timeoutMs = 10000;
+
+  /// Constant reconnect delay in milliseconds.
+  ///
+  /// Used when [backoff] is not supplied.
+  late final int reconnectAfterMs;
+
+  /// Maximum reconnect window expressed as reconnect attempts.
+  ///
+  /// Used to configure the underlying WebSocket connection timeout.
+  late final int maxReconnectAttempts;
 
   StreamSubscription? _messageSubscription;
   StreamSubscription? _connectionSubscription;
@@ -50,16 +71,28 @@ class Socket {
   /// [params] - Optional query parameters
   /// [headers] - Optional headers
   /// [vsn] - The version string (default: "2.0.0")
+  /// [serializer] - Encodes and decodes Phoenix transport messages
   Socket({
     required String url,
     required String path,
     Map<String, String>? params,
     Map<String, String>? headers,
     String vsn = "2.0.0",
+    PhoenixSerializer serializer = const JsonPhoenixSerializer(),
+    Backoff? backoff,
+    Duration? connectionTimeout,
+    int reconnectAfterMs = 5000,
+    int maxReconnectAttempts = 5,
   })  : _url = url,
         _path = path,
         _params = params,
-        _vsn = vsn;
+        _headers = headers,
+        _vsn = vsn,
+        _serializer = serializer,
+        _backoff = backoff,
+        _connectionTimeout = connectionTimeout,
+        reconnectAfterMs = reconnectAfterMs,
+        maxReconnectAttempts = maxReconnectAttempts;
 
   /// Builds the full WebSocket URL
   String get _fullUrl {
@@ -86,6 +119,9 @@ class Socket {
   /// Checks if the socket is connected
   bool get isConnected => _state == SocketState.open;
 
+  /// Generates a unique message reference.
+  String makeRef() => (_messageRef++).toString();
+
   /// Connects to the Phoenix server
   Future<void> connect() async {
     if (_state == SocketState.open || _state == SocketState.connecting) {
@@ -97,7 +133,16 @@ class Socket {
 
     try {
       final uri = Uri.parse(_fullUrl);
-      _webSocket = WebSocket(uri);
+      _webSocket = WebSocket(
+        uri,
+        headers: _headers,
+        backoff: _backoff ??
+            ConstantBackoff(Duration(milliseconds: reconnectAfterMs)),
+        timeout: _connectionTimeout ??
+            Duration(
+              milliseconds: reconnectAfterMs * maxReconnectAttempts,
+            ),
+      );
 
       // Monitor connection state
       _connectionSubscription =
@@ -107,6 +152,9 @@ class Socket {
             _state = SocketState.open;
             _updateState();
             _startHeartbeat();
+            for (final callback in List<void Function()>.from(_openCallbacks)) {
+              callback();
+            }
           }
         } else if (connectionState is Connecting) {
           if (_state != SocketState.connecting) {
@@ -122,6 +170,12 @@ class Socket {
           _state = SocketState.closed;
           _updateState();
           _stopHeartbeat();
+          _completePendingWithError(
+            connectionState.error ?? StateError('Socket disconnected.'),
+          );
+          for (final callback in List<void Function()>.from(_closeCallbacks)) {
+            callback();
+          }
           if (connectionState.error != null) {
             _handleError(connectionState.error);
           }
@@ -133,11 +187,7 @@ class Socket {
 
       // Listen to messages
       _messageSubscription = _webSocket!.messages.listen(
-        (message) {
-          if (message is String) {
-            _handleMessage(message);
-          }
-        },
+        _handleMessage,
         onError: _handleError,
         onDone: _handleClose,
         cancelOnError: false,
@@ -182,7 +232,7 @@ class Socket {
 
     _state = SocketState.closed;
     _updateState();
-    _pendingMessages.clear();
+    _completePendingWithError(StateError('Socket disconnected.'));
   }
 
   /// Sends a message to the server
@@ -191,14 +241,15 @@ class Socket {
   Future<Map<String, dynamic>>? push({
     required String topic,
     required String event,
-    required Map<String, dynamic> payload,
+    Object? payload,
     String? joinRef,
+    int? timeoutMs,
   }) {
     if (_state != SocketState.open || _webSocket == null) {
       return null;
     }
 
-    final ref = (_messageRef++).toString();
+    final ref = makeRef();
     final message = [
       joinRef,
       ref,
@@ -207,23 +258,32 @@ class Socket {
       payload,
     ];
 
-    final completer = Completer<Map<String, dynamic>>();
-    _pendingMessages[ref] = completer;
+    final pending = _PendingPush(
+      Completer<Map<String, dynamic>>(),
+      Timer(Duration(milliseconds: timeoutMs ?? this.timeoutMs), () {
+        final removed = _pendingMessages.remove(ref);
+        removed?.completeError(TimeoutException(
+          'Push timed out for $topic:$event.',
+          Duration(milliseconds: timeoutMs ?? this.timeoutMs),
+        ));
+      }),
+    );
+    _pendingMessages[ref] = pending;
 
     try {
-      _webSocket!.send(jsonEncode(message));
+      _webSocket!.send(_serializer.encode(message));
     } catch (e) {
       _pendingMessages.remove(ref);
-      completer.completeError(e);
+      pending.completeError(e);
     }
 
-    return completer.future;
+    return pending.completer.future;
   }
 
   /// Handles incoming messages from the server
-  void _handleMessage(String data) {
+  void _handleMessage(Object? data) {
     try {
-      final message = jsonDecode(data) as List;
+      final message = _serializer.decode(data);
 
       if (message.length < 4) {
         return;
@@ -233,9 +293,7 @@ class Socket {
       final ref = message[1]?.toString();
       final topic = message[2]?.toString();
       final event = message[3]?.toString();
-      final payload = message.length > 4
-          ? message[4] as Map<String, dynamic>?
-          : <String, dynamic>{};
+      final payload = message.length > 4 ? _asMap(message[4]) : null;
 
       final messageMap = {
         'join_ref': joinRef,
@@ -247,10 +305,8 @@ class Socket {
 
       // Handle reply messages
       if (ref != null && _pendingMessages.containsKey(ref)) {
-        final completer = _pendingMessages.remove(ref);
-        if (completer != null && !completer.isCompleted) {
-          completer.complete(messageMap);
-        }
+        final pending = _pendingMessages.remove(ref);
+        pending?.complete(messageMap);
       }
 
       // Trigger callbacks
@@ -269,6 +325,30 @@ class Socket {
     }
   }
 
+  Object? _asMap(Object? value) {
+    if (value == null) {
+      return null;
+    }
+
+    if (value is Map<String, dynamic>) {
+      return value;
+    }
+
+    if (value is Map) {
+      return Map<String, dynamic>.from(value);
+    }
+
+    return value;
+  }
+
+  void _completePendingWithError(Object error) {
+    final pending = Map<String, _PendingPush>.from(_pendingMessages);
+    _pendingMessages.clear();
+    for (final push in pending.values) {
+      push.completeError(error);
+    }
+  }
+
   /// Handles WebSocket errors
   void _handleError(dynamic error) {
     if (onError != null) {
@@ -282,6 +362,10 @@ class Socket {
     _updateState();
     _stopHeartbeat();
     _webSocket = null;
+    _completePendingWithError(StateError('Socket closed.'));
+    for (final callback in List<void Function()>.from(_closeCallbacks)) {
+      callback();
+    }
   }
 
   /// Updates the socket state and triggers callbacks
@@ -332,5 +416,62 @@ class Socket {
   void off(String topic, String event, MessageCallback callback) {
     final key = '$topic:$event';
     _messageCallbacks[key]?.remove(callback);
+  }
+
+  /// Registers a callback for socket open/reopen events.
+  void onOpen(void Function() callback) {
+    _openCallbacks.add(callback);
+  }
+
+  /// Removes a socket open callback.
+  void offOpen(void Function() callback) {
+    _openCallbacks.remove(callback);
+  }
+
+  /// Registers a callback for socket close events.
+  void onClose(void Function() callback) {
+    _closeCallbacks.add(callback);
+  }
+
+  /// Removes a socket close callback.
+  void offClose(void Function() callback) {
+    _closeCallbacks.remove(callback);
+  }
+
+  /// Registers a channel topic and closes any existing channel for that topic.
+  void registerChannel(String topic, void Function() closeExisting) {
+    final existing = _channelClosers[topic];
+    if (existing != null && existing != closeExisting) {
+      existing();
+    }
+    _channelClosers[topic] = closeExisting;
+  }
+
+  /// Removes a channel topic registration.
+  void unregisterChannel(String topic, void Function() closeExisting) {
+    if (_channelClosers[topic] == closeExisting) {
+      _channelClosers.remove(topic);
+    }
+  }
+}
+
+class _PendingPush {
+  final Completer<Map<String, dynamic>> completer;
+  final Timer timer;
+
+  _PendingPush(this.completer, this.timer);
+
+  void complete(Map<String, dynamic> message) {
+    timer.cancel();
+    if (!completer.isCompleted) {
+      completer.complete(message);
+    }
+  }
+
+  void completeError(Object error) {
+    timer.cancel();
+    if (!completer.isCompleted) {
+      completer.completeError(error);
+    }
   }
 }

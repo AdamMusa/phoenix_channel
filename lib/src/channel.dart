@@ -11,7 +11,7 @@ enum ChannelState {
 }
 
 /// Callback function type for channel events
-typedef ChannelEventCallback = void Function(Map<String, dynamic> payload);
+typedef ChannelEventCallback = void Function(Object? payload);
 
 /// Callback function type for channel state changes
 typedef ChannelStateCallback = void Function(ChannelState state);
@@ -25,9 +25,18 @@ class Channel {
   String? _joinRef;
   ChannelState _state = ChannelState.closed;
   final Map<String, List<ChannelEventCallback>> _eventCallbacks = {};
+  final Map<String, MessageCallback> _socketCallbacks = {};
+  late final void Function() _socketOpenCallback;
+  late final void Function() _socketCloseCallback;
+  late final void Function() _duplicateCloseCallback;
+  bool _wantsToBeJoined = false;
+  bool _isRejoining = false;
+  Timer? _rejoinTimer;
+  int _rejoinAttempts = 0;
 
   ChannelStateCallback? onStateChange;
   ChannelEventCallback? onError;
+  ChannelEventCallback? onClose;
   ChannelEventCallback? onJoin;
   ChannelEventCallback? onLeave;
 
@@ -42,7 +51,16 @@ class Channel {
     Map<String, dynamic>? params,
   })  : _socket = socket,
         _topic = topic,
-        _params = params ?? {};
+        _params = params ?? {} {
+    _socketOpenCallback = _handleSocketOpen;
+    _socketCloseCallback = _handleSocketClose;
+    _duplicateCloseCallback = _handleDuplicateJoin;
+    _socket.registerChannel(_topic, _duplicateCloseCallback);
+    _socket.onOpen(_socketOpenCallback);
+    _socket.onClose(_socketCloseCallback);
+    _registerLifecycleCallback('phx_error');
+    _registerLifecycleCallback('phx_close');
+  }
 
   /// Gets the topic name
   String get topic => _topic;
@@ -56,7 +74,10 @@ class Channel {
   /// Joins the channel
   ///
   /// Returns a Future that completes when the join is successful or fails
-  Future<Map<String, dynamic>?> join({Map<String, dynamic>? params}) async {
+  Future<Map<String, dynamic>?> join({
+    Map<String, dynamic>? params,
+    int? timeoutMs,
+  }) async {
     if (_state == ChannelState.joined || _state == ChannelState.joining) {
       return null;
     }
@@ -67,20 +88,21 @@ class Channel {
 
     _state = ChannelState.joining;
     _updateState();
+    _wantsToBeJoined = true;
 
     final joinParams = <String, dynamic>{
       ..._params,
       if (params != null) ...params,
     };
 
-    // Generate a unique join reference
-    _joinRef = DateTime.now().millisecondsSinceEpoch.toString();
+    _joinRef = _socket.makeRef();
 
     final response = await _socket.push(
       topic: _topic,
       event: 'phx_join',
       payload: joinParams,
       joinRef: _joinRef,
+      timeoutMs: timeoutMs,
     );
 
     if (response != null) {
@@ -88,6 +110,7 @@ class Channel {
 
       if (status == 'ok') {
         _state = ChannelState.joined;
+        _rejoinAttempts = 0;
         _updateState();
         if (onJoin != null) {
           onJoin!(response['payload'] ?? {});
@@ -117,6 +140,9 @@ class Channel {
 
     _state = ChannelState.leaving;
     _updateState();
+    _wantsToBeJoined = false;
+    _stopRejoinTimer();
+    _socket.unregisterChannel(_topic, _duplicateCloseCallback);
 
     final response = await _socket.push(
       topic: _topic,
@@ -146,7 +172,8 @@ class Channel {
   /// Returns a Future that completes with the server's reply
   Future<Map<String, dynamic>?> push({
     required String event,
-    required Map<String, dynamic> payload,
+    Object? payload,
+    int? timeoutMs,
   }) async {
     if (_state != ChannelState.joined) {
       return null;
@@ -158,6 +185,7 @@ class Channel {
       payload: payload,
       joinRef:
           null, // join_reference should be null for custom events per Phoenix spec
+      timeoutMs: timeoutMs,
     );
     return result;
   }
@@ -169,16 +197,7 @@ class Channel {
   void on(String event, ChannelEventCallback callback) {
     if (!_eventCallbacks.containsKey(event)) {
       _eventCallbacks[event] = [];
-
-      // Register with the socket to receive messages for this topic:event
-      _socket.on(_topic, event, (message) {
-        if (message['topic'] == _topic && message['event'] == event) {
-          final callbacks = _eventCallbacks[event] ?? [];
-          for (final cb in callbacks) {
-            cb(message['payload'] ?? {});
-          }
-        }
-      });
+      _registerSocketCallback(event);
     }
 
     _eventCallbacks[event]!.add(callback);
@@ -190,9 +209,139 @@ class Channel {
   /// [callback] - The callback function to remove
   void off(String event, ChannelEventCallback callback) {
     _eventCallbacks[event]?.remove(callback);
-    _socket.off(_topic, event, (message) {
-      // This is a placeholder - the actual callback matching is done in on()
+    if (_eventCallbacks[event]?.isEmpty ?? false) {
+      _eventCallbacks.remove(event);
+      final socketCallback = _socketCallbacks.remove(event);
+      if (socketCallback != null) {
+        _socket.off(_topic, event, socketCallback);
+      }
+    }
+  }
+
+  /// Removes all listeners and socket hooks for this channel.
+  void dispose() {
+    _wantsToBeJoined = false;
+    _stopRejoinTimer();
+    _socket.offOpen(_socketOpenCallback);
+    _socket.offClose(_socketCloseCallback);
+    _socket.unregisterChannel(_topic, _duplicateCloseCallback);
+    for (final entry in _socketCallbacks.entries) {
+      _socket.off(_topic, entry.key, entry.value);
+    }
+    _socketCallbacks.clear();
+    _eventCallbacks.clear();
+  }
+
+  void _registerSocketCallback(String event) {
+    if (_socketCallbacks.containsKey(event)) {
+      return;
+    }
+
+    final socketCallback = (Map<String, dynamic> message) {
+      if (message['topic'] == _topic && message['event'] == event) {
+        final callbacks = _eventCallbacks[event] ?? [];
+        for (final cb in List<ChannelEventCallback>.from(callbacks)) {
+          cb(message['payload']);
+        }
+      }
+    };
+
+    _socketCallbacks[event] = socketCallback;
+    _socket.on(_topic, event, socketCallback);
+  }
+
+  void _registerLifecycleCallback(String event) {
+    final socketCallback = (Map<String, dynamic> message) {
+      if (message['topic'] != _topic || message['event'] != event) {
+        return;
+      }
+
+      if (event == 'phx_error') {
+        _state = ChannelState.errored;
+        _updateState();
+        if (onError != null) {
+          onError!(message['payload']);
+        }
+        _dispatchEventCallbacks(event, message['payload']);
+        _scheduleRejoin();
+      } else if (event == 'phx_close') {
+        _state = ChannelState.closed;
+        _updateState();
+        if (onClose != null) {
+          onClose!(message['payload']);
+        }
+        _dispatchEventCallbacks(event, message['payload']);
+      }
+    };
+
+    _socketCallbacks[event] = socketCallback;
+    _socket.on(_topic, event, socketCallback);
+  }
+
+  void _handleSocketOpen() {
+    if (_wantsToBeJoined && _state != ChannelState.joined) {
+      _scheduleRejoin(immediate: true);
+    }
+  }
+
+  void _handleSocketClose() {
+    if (_wantsToBeJoined) {
+      _state = ChannelState.errored;
+      _updateState();
+    }
+  }
+
+  void _handleDuplicateJoin() {
+    _wantsToBeJoined = false;
+    _stopRejoinTimer();
+    _state = ChannelState.closed;
+    _updateState();
+    if (onClose != null) {
+      onClose!(const {'reason': 'duplicate_join'});
+    }
+  }
+
+  void _dispatchEventCallbacks(String event, Object? payload) {
+    final callbacks = _eventCallbacks[event] ?? [];
+    for (final callback in List<ChannelEventCallback>.from(callbacks)) {
+      callback(payload);
+    }
+  }
+
+  void _scheduleRejoin({bool immediate = false}) {
+    if (!_wantsToBeJoined || _isRejoining) {
+      return;
+    }
+
+    _stopRejoinTimer();
+    final delay = immediate
+        ? Duration.zero
+        : Duration(milliseconds: _rejoinDelayMs(_rejoinAttempts++));
+    _rejoinTimer = Timer(delay, () async {
+      if (!_wantsToBeJoined || !_socket.isConnected) {
+        return;
+      }
+
+      _isRejoining = true;
+      try {
+        await join();
+      } finally {
+        _isRejoining = false;
+      }
     });
+  }
+
+  int _rejoinDelayMs(int attempts) {
+    const delays = [1000, 5000, 10000];
+    if (attempts < delays.length) {
+      return delays[attempts];
+    }
+    return 10000;
+  }
+
+  void _stopRejoinTimer() {
+    _rejoinTimer?.cancel();
+    _rejoinTimer = null;
   }
 
   /// Updates the channel state and triggers callbacks

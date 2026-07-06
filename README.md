@@ -11,6 +11,8 @@ A Flutter package for connecting to Phoenix Channels via WebSocket. This package
 - ✅ Event-based API with callbacks
 - ✅ Automatic reconnection support
 - ✅ Type-safe message handling
+- ✅ Custom serializers for JSON, MessagePack, or other Phoenix-compatible formats
+- ✅ Push timeouts, channel rejoin, lifecycle events, and Presence helpers
 
 ## Installation
 
@@ -103,12 +105,14 @@ class ChatService {
       url: 'ws://localhost:4000',
       path: '/socket/websocket',
       params: {'token': 'user_token'},
+      headers: {'authorization': 'Bearer user_token'},
+      reconnectAfterMs: 5000,
+      maxReconnectAttempts: 10,
     );
 
-    // Configure reconnection
-    _socket.reconnectAfterMs = 5000;
-    _socket.maxReconnectAttempts = 10;
+    // Configure heartbeat and push timeouts
     _socket.heartbeatIntervalMs = 30000;
+    _socket.timeoutMs = 10000;
 
     _socket.onStateChange = (state) {
       print('Socket: $state');
@@ -123,6 +127,14 @@ class ChatService {
 
     _channel.onJoin = (payload) {
       print('Joined room: $payload');
+    };
+
+    _channel.onError = (payload) {
+      print('Channel error: $payload');
+    };
+
+    _channel.onClose = (payload) {
+      print('Channel closed: $payload');
     };
 
     await _channel.join();
@@ -146,6 +158,84 @@ class ChatService {
 }
 ```
 
+### Custom Serializer
+
+`Socket` uses JSON by default, but you can provide a custom `PhoenixSerializer`
+to use another transport format such as MessagePack. Add your preferred
+MessagePack package to your app, then encode and decode Phoenix's
+`[joinRef, ref, topic, event, payload]` message list.
+
+```dart
+import 'package:phoenix_channel/phoenix_channel.dart';
+
+class MessagePackPhoenixSerializer implements PhoenixSerializer {
+  const MessagePackPhoenixSerializer();
+
+  @override
+  Object? encode(List<Object?> message) {
+    // Return the binary payload from your MessagePack package.
+    return messagePackEncode(message);
+  }
+
+  @override
+  List<Object?> decode(Object? message) {
+    // Decode the binary payload from your MessagePack package.
+    final decoded = messagePackDecode(message);
+    return List<Object?>.from(decoded as List);
+  }
+}
+
+final socket = Socket(
+  url: 'ws://localhost:4000',
+  path: '/socket/websocket',
+  serializer: const MessagePackPhoenixSerializer(),
+);
+```
+
+### Push Timeouts
+
+Pushes complete with the server reply or throw a `TimeoutException` when no
+reply arrives in time. The default is `socket.timeoutMs`, and each push can
+override it.
+
+```dart
+import 'dart:async';
+
+try {
+  final reply = await channel.push(
+    event: 'new_msg',
+    payload: {'body': 'hello'},
+    timeoutMs: 5000,
+  );
+
+  final status = reply?['payload']?['status'];
+  if (status == 'ok') {
+    print('Message accepted');
+  }
+} on TimeoutException {
+  print('No reply from the server');
+}
+```
+
+### Presence
+
+Use `Presence` to track Phoenix Presence state and diffs from
+`presence_state` and `presence_diff` events.
+
+```dart
+final presence = Presence(channel);
+
+presence.onSync(() {
+  final users = presence.list((id, presence) {
+    return {
+      'id': id,
+      'metas': presence['metas'],
+    };
+  });
+  print('Online users: $users');
+});
+```
+
 ## API Reference
 
 ### Socket
@@ -161,6 +251,11 @@ Socket({
   Map<String, String>? params,
   Map<String, String>? headers,
   String vsn = "2.0.0",
+  PhoenixSerializer serializer = const JsonPhoenixSerializer(),
+  Backoff? backoff,
+  Duration? connectionTimeout,
+  int reconnectAfterMs = 5000,
+  int maxReconnectAttempts = 5,
 })
 ```
 
@@ -169,6 +264,7 @@ Socket({
 - `state` - Current socket state (`SocketState`)
 - `isConnected` - Whether the socket is connected (bool)
 - `heartbeatIntervalMs` - Heartbeat interval in milliseconds (default: 30000)
+- `timeoutMs` - Default push timeout in milliseconds (default: 10000)
 - `reconnectAfterMs` - Reconnection delay in milliseconds (default: 5000)
 - `maxReconnectAttempts` - Maximum reconnection attempts (default: 5)
 
@@ -176,9 +272,12 @@ Socket({
 
 - `Future<void> connect()` - Connect to the server
 - `void disconnect()` - Disconnect from the server
-- `Future<Map<String, dynamic>>? push(...)` - Send a message to the server
+- `String makeRef()` - Generate a Phoenix message reference
+- `Future<Map<String, dynamic>>? push(...)` - Send a message to the server, with an optional timeout
 - `void on(String topic, String event, MessageCallback callback)` - Register a callback
 - `void off(String topic, String event, MessageCallback callback)` - Remove a callback
+- `void onOpen(void Function() callback)` - Register an open/reopen callback
+- `void onClose(void Function() callback)` - Register a close callback
 
 #### Callbacks
 
@@ -218,12 +317,14 @@ Channel({
 
 - `onStateChange` - Called when channel state changes
 - `onError` - Called when a channel error occurs
+- `onClose` - Called when the server sends `phx_close`
 - `onJoin` - Called when successfully joined
 - `onLeave` - Called when successfully left
 
 ## Message Format
 
-The package follows the Phoenix Channels V2 protocol. Messages are sent as JSON arrays in the format:
+The package follows the Phoenix Channels V2 protocol. Messages are sent as
+serializer-defined arrays in the format:
 
 ```
 [join_reference, message_reference, topic_name, event_name, payload]
@@ -231,13 +332,14 @@ The package follows the Phoenix Channels V2 protocol. Messages are sent as JSON 
 
 ## Special Events
 
-The package handles three special events automatically:
+The package handles these special events automatically:
 
 1. **phx_join** - Joins a channel
 2. **phx_leave** - Leaves a channel
 3. **heartbeat** - Maintains the WebSocket connection (automatic)
+4. **phx_error** - Marks the channel errored and schedules rejoin
+5. **phx_close** - Marks the channel closed and calls `onClose`
 
 ## License
 
 This package is licensed under the MIT License.
-

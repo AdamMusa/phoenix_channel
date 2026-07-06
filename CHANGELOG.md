@@ -1,3 +1,21 @@
+## [1.0.2] - 07-06-2026
+
+### Added
+
+- Custom Phoenix serializer support for JSON, MessagePack, and other transport formats.
+- Push timeouts with configurable socket defaults and per-push overrides.
+- Channel lifecycle handling for `phx_error` and `phx_close`.
+- Automatic channel rejoin after reconnects and channel errors.
+- Phoenix Presence helper for `presence_state` and `presence_diff` events.
+- Socket open/close hooks and unique reference generation.
+
+### Fixed
+
+- Pass configured headers to the WebSocket connection.
+- Make channel event unsubscription remove the registered socket listener.
+- Support non-map payloads for Phoenix-compatible serializers.
+- Handle duplicate channel subscriptions locally.
+
 ## [1.0.1] - 11-23-2025
 
 ### Added
